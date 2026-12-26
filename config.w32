@@ -1,0 +1,6 @@
+ARG_ENABLE("nbt", "Enable nbt support", "no");
+
+if (PHP_NBT != "no") {
+	AC_DEFINE("HAVE_NBT", 1, "nbt support enabled");
+	EXTENSION("nbt", "nbt.cpp", PHP_NBT_SHARED, "/std:c++17 /permissive- /EHsc");
+}

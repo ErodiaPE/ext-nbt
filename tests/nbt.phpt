@@ -94,6 +94,37 @@ namespace {
 	} catch (NbtDataException $e) {
 		echo "depth:ok\n";
 	}
+
+	// Hard depth limit enforced even when maxDepth = 0 (prevents C stack overflow)
+	try {
+		nbt_read(str_repeat("\x0a\x00\x00", 600), NBT_FORMAT_LITTLE_ENDIAN);
+		echo "FAIL harddepth\n";
+	} catch (NbtDataException $e) {
+		echo "harddepth:ok\n";
+	}
+
+	// Malicious TAG_List / TAG_IntArray claiming 2B elements must throw NbtDataException, not OOM
+	foreach ([
+		["list_le", "\x09\x00\x00\x01\xff\xff\xff\x7f", NBT_FORMAT_LITTLE_ENDIAN],
+		["list_net", "\x09\x00\x01\xfe\xff\xff\xff\x0f", NBT_FORMAT_NETWORK],
+		["intarr_le", "\x0b\x00\x00\xff\xff\xff\x7f", NBT_FORMAT_LITTLE_ENDIAN],
+		["intarr_net", "\x0b\x00\xfe\xff\xff\xff\x0f", NBT_FORMAT_NETWORK],
+	] as [$label, $bad, $fmt]) {
+		try {
+			nbt_read($bad, $fmt);
+			echo "FAIL $label\n";
+		} catch (NbtDataException $e) {
+			echo "$label:ok\n";
+		}
+	}
+
+	// Invalid IntArrayTag element type throws InvalidArgumentException instead of leaking pointer bits
+	try {
+		nbt_write(new TreeRoot(new IntArrayTag(["not_an_int"])), NBT_FORMAT_LITTLE_ENDIAN);
+		echo "FAIL badintarr\n";
+	} catch (\InvalidArgumentException $e) {
+		echo "badintarr:ok\n";
+	}
 }
 ?>
 --EXPECT--
@@ -114,3 +145,9 @@ bool(true)
 bool(true)
 trunc:ok
 depth:ok
+harddepth:ok
+list_le:ok
+list_net:ok
+intarr_le:ok
+intarr_net:ok
+badintarr:ok

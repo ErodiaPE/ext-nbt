@@ -3,8 +3,10 @@
 #include "config.h"
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -39,6 +41,8 @@ constexpr uint8_t TAG_COMPOUND = 10;
 constexpr uint8_t TAG_INT_ARRAY = 11;
 
 constexpr size_t MAX_STRING_LEN = 32767;
+constexpr zend_long MAX_HARD_READ_DEPTH = 512;
+constexpr uint32_t MAX_INITIAL_ARRAY_ALLOC = 1024;
 constexpr int MAX_WRITE_DEPTH = 512;
 
 struct NbtDataError : public std::runtime_error {
@@ -115,7 +119,7 @@ struct NbtClasses {
 	uint32_t intArrayValueOff;
 };
 
-thread_local NbtClasses *nbtClasses = nullptr;
+ZEND_TLS NbtClasses *nbtClasses = nullptr;
 
 zend_class_entry *lookupClass(const char *name, size_t len) {
 	zend_string *zname = zend_string_init(name, len, 0);
@@ -451,15 +455,21 @@ public:
 			case TAG_LIST: {
 				const uint8_t tagType = readByte();
 				const int32_t size = readInt();
-				HashGuard hguard(size > 0 ? zend_new_array(static_cast<uint32_t>(size)) : zend_new_array(0));
 				if (size > 0) {
 					if (tagType == TAG_END) {
 						throw NbtDataError("Unexpected non-empty list of TAG_End");
 					}
-					if (maxDepth > 0 && ++currentDepth > maxDepth) {
-						--currentDepth;
-						throw NbtDataError("Nesting level too deep: reached max depth of " + std::to_string(maxDepth) + " tags");
+					if (tagType > TAG_INT_ARRAY) {
+						throw NbtDataError("Unknown NBT tag type " + std::to_string(tagType));
 					}
+					// Every NBT element consumes at least 1 byte; validate before allocating to prevent OOM DoS.
+					need(static_cast<size_t>(size));
+					const zend_long effectiveMaxDepth = (maxDepth > 0 && maxDepth < MAX_HARD_READ_DEPTH) ? maxDepth : MAX_HARD_READ_DEPTH;
+					if (++currentDepth > effectiveMaxDepth) {
+						--currentDepth;
+						throw NbtDataError("Nesting level too deep: reached max depth of " + std::to_string(effectiveMaxDepth) + " tags");
+					}
+					HashGuard hguard(zend_new_array(std::min<uint32_t>(static_cast<uint32_t>(size), MAX_INITIAL_ARRAY_ALLOC)));
 					try {
 						zend_hash_real_init_packed(hguard.ht);
 						for (int32_t i = 0; i < size; ++i) {
@@ -467,27 +477,31 @@ public:
 							zend_hash_next_index_insert_new(hguard.ht, &elem);
 						}
 					} catch (...) {
-						if (maxDepth > 0) {
-							--currentDepth;
-						}
+						--currentDepth;
 						throw;
 					}
-					if (maxDepth > 0) {
-						--currentDepth;
-					}
+					--currentDepth;
+					object_init_ex(&guard.zv, cls.listCe);
+					guard.arm();
+					ZVAL_LONG(OBJ_PROP(Z_OBJ(guard.zv), cls.listTagTypeOff), static_cast<zend_long>(tagType));
+					zval *valProp = OBJ_PROP(Z_OBJ(guard.zv), cls.listValueOff);
+					zval_ptr_dtor(valProp);
+					ZVAL_ARR(valProp, hguard.release());
+					return guard.release();
 				}
 				object_init_ex(&guard.zv, cls.listCe);
 				guard.arm();
 				ZVAL_LONG(OBJ_PROP(Z_OBJ(guard.zv), cls.listTagTypeOff), static_cast<zend_long>(tagType));
 				zval *valProp = OBJ_PROP(Z_OBJ(guard.zv), cls.listValueOff);
 				zval_ptr_dtor(valProp);
-				ZVAL_ARR(valProp, hguard.release());
+				ZVAL_ARR(valProp, zend_new_array(0));
 				return guard.release();
 			}
 			case TAG_COMPOUND: {
-				if (maxDepth > 0 && ++currentDepth > maxDepth) {
+				const zend_long effectiveMaxDepth = (maxDepth > 0 && maxDepth < MAX_HARD_READ_DEPTH) ? maxDepth : MAX_HARD_READ_DEPTH;
+				if (++currentDepth > effectiveMaxDepth) {
 					--currentDepth;
-					throw NbtDataError("Nesting level too deep: reached max depth of " + std::to_string(maxDepth) + " tags");
+					throw NbtDataError("Nesting level too deep: reached max depth of " + std::to_string(effectiveMaxDepth) + " tags");
 				}
 				HashGuard hguard(zend_new_array(8));
 				try {
@@ -512,14 +526,10 @@ public:
 						zend_string_release(zkey);
 					}
 				} catch (...) {
-					if (maxDepth > 0) {
-						--currentDepth;
-					}
+					--currentDepth;
 					throw;
 				}
-				if (maxDepth > 0) {
-					--currentDepth;
-				}
+				--currentDepth;
 				object_init_ex(&guard.zv, cls.compoundCe);
 				guard.arm();
 				zval *valProp = OBJ_PROP(Z_OBJ(guard.zv), cls.compoundValueOff);
@@ -532,10 +542,14 @@ public:
 				if (count < 0) {
 					throw NbtDataError("Array length cannot be less than zero (" + std::to_string(count) + " < 0)");
 				}
-				if (format != FORMAT_NETWORK) {
-					need(static_cast<size_t>(count) * 4);
+				const size_t ucount = static_cast<size_t>(count);
+				// Validate buffer has enough bytes (at least 1B per VarInt in Network, 4B per int in LE/BE) before allocating.
+				if (format == FORMAT_NETWORK) {
+					need(ucount);
+				} else if (ucount > (len - pos) / 4) {
+					throw NbtDataError("Not enough bytes left in buffer");
 				}
-				HashGuard hguard(zend_new_array(static_cast<uint32_t>(count)));
+				HashGuard hguard(zend_new_array(std::min<uint32_t>(static_cast<uint32_t>(count), MAX_INITIAL_ARRAY_ALLOC)));
 				zend_hash_real_init_packed(hguard.ht);
 				for (int32_t i = 0; i < count; ++i) {
 					zval elem;
@@ -676,43 +690,73 @@ public:
 			case TAG_BYTE: {
 				zval *p = OBJ_PROP(obj, cls.byteValueOff);
 				ZVAL_DEREF(p);
+				if (Z_TYPE_P(p) != IS_LONG) {
+					throw NbtInvalidArgError("ByteTag value must be an int");
+				}
 				writeByte(static_cast<uint8_t>(Z_LVAL_P(p)));
 				return;
 			}
 			case TAG_SHORT: {
 				zval *p = OBJ_PROP(obj, cls.shortValueOff);
 				ZVAL_DEREF(p);
+				if (Z_TYPE_P(p) != IS_LONG) {
+					throw NbtInvalidArgError("ShortTag value must be an int");
+				}
 				writeShort(static_cast<uint16_t>(Z_LVAL_P(p)));
 				return;
 			}
 			case TAG_INT: {
 				zval *p = OBJ_PROP(obj, cls.intValueOff);
 				ZVAL_DEREF(p);
+				if (Z_TYPE_P(p) != IS_LONG) {
+					throw NbtInvalidArgError("IntTag value must be an int");
+				}
 				writeInt(static_cast<int32_t>(Z_LVAL_P(p)));
 				return;
 			}
 			case TAG_LONG: {
 				zval *p = OBJ_PROP(obj, cls.longValueOff);
 				ZVAL_DEREF(p);
+				if (Z_TYPE_P(p) != IS_LONG) {
+					throw NbtInvalidArgError("LongTag value must be an int");
+				}
 				writeLong(static_cast<int64_t>(Z_LVAL_P(p)));
 				return;
 			}
 			case TAG_FLOAT: {
 				zval *p = OBJ_PROP(obj, cls.floatValueOff);
 				ZVAL_DEREF(p);
-				writeFloat(Z_TYPE_P(p) == IS_DOUBLE ? Z_DVAL_P(p) : static_cast<double>(Z_LVAL_P(p)));
+				if (Z_TYPE_P(p) == IS_DOUBLE) {
+					writeFloat(Z_DVAL_P(p));
+				} else if (Z_TYPE_P(p) == IS_LONG) {
+					writeFloat(static_cast<double>(Z_LVAL_P(p)));
+				} else {
+					throw NbtInvalidArgError("FloatTag value must be a float");
+				}
 				return;
 			}
 			case TAG_DOUBLE: {
 				zval *p = OBJ_PROP(obj, cls.doubleValueOff);
 				ZVAL_DEREF(p);
-				writeDouble(Z_TYPE_P(p) == IS_DOUBLE ? Z_DVAL_P(p) : static_cast<double>(Z_LVAL_P(p)));
+				if (Z_TYPE_P(p) == IS_DOUBLE) {
+					writeDouble(Z_DVAL_P(p));
+				} else if (Z_TYPE_P(p) == IS_LONG) {
+					writeDouble(static_cast<double>(Z_LVAL_P(p)));
+				} else {
+					throw NbtInvalidArgError("DoubleTag value must be a float");
+				}
 				return;
 			}
 			case TAG_BYTE_ARRAY: {
 				zval *p = OBJ_PROP(obj, cls.byteArrayValueOff);
 				ZVAL_DEREF(p);
+				if (Z_TYPE_P(p) != IS_STRING) {
+					throw NbtInvalidArgError("ByteArrayTag value must be a string");
+				}
 				zend_string *s = Z_STR_P(p);
+				if (ZSTR_LEN(s) > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+					throw NbtInvalidArgError("ByteArrayTag length exceeds maximum 32-bit signed int");
+				}
 				writeInt(static_cast<int32_t>(ZSTR_LEN(s)));
 				out.append(ZSTR_VAL(s), ZSTR_LEN(s));
 				return;
@@ -720,6 +764,9 @@ public:
 			case TAG_STRING: {
 				zval *p = OBJ_PROP(obj, cls.stringValueOff);
 				ZVAL_DEREF(p);
+				if (Z_TYPE_P(p) != IS_STRING) {
+					throw NbtInvalidArgError("StringTag value must be a string");
+				}
 				zend_string *s = Z_STR_P(p);
 				writeString(ZSTR_VAL(s), ZSTR_LEN(s));
 				return;
@@ -729,6 +776,9 @@ public:
 				ZVAL_DEREF(tp);
 				zval *vp = OBJ_PROP(obj, cls.listValueOff);
 				ZVAL_DEREF(vp);
+				if (Z_TYPE_P(tp) != IS_LONG || Z_TYPE_P(vp) != IS_ARRAY) {
+					throw NbtInvalidArgError("ListTag properties are not initialised");
+				}
 				HashTable *ht = Z_ARRVAL_P(vp);
 				const uint8_t elemType = static_cast<uint8_t>(Z_LVAL_P(tp));
 				writeByte(elemType);
@@ -740,6 +790,9 @@ public:
 						throw NbtInvalidArgError("ListTag element must be a Tag object");
 					}
 					const uint8_t actualType = getTagType(Z_OBJCE_P(elem));
+					if (actualType != elemType) {
+						throw NbtInvalidArgError("ListTag element type does not match list tagType");
+					}
 					writeTagPayload(Z_OBJ_P(elem), actualType, depth + 1);
 				} ZEND_HASH_FOREACH_END();
 				return;
@@ -747,6 +800,9 @@ public:
 			case TAG_COMPOUND: {
 				zval *vp = OBJ_PROP(obj, cls.compoundValueOff);
 				ZVAL_DEREF(vp);
+				if (Z_TYPE_P(vp) != IS_ARRAY) {
+					throw NbtInvalidArgError("CompoundTag value must be an array");
+				}
 				HashTable *ht = Z_ARRVAL_P(vp);
 				zend_ulong idx;
 				zend_string *key;
@@ -772,11 +828,17 @@ public:
 			case TAG_INT_ARRAY: {
 				zval *vp = OBJ_PROP(obj, cls.intArrayValueOff);
 				ZVAL_DEREF(vp);
+				if (Z_TYPE_P(vp) != IS_ARRAY) {
+					throw NbtInvalidArgError("IntArrayTag value must be an array");
+				}
 				HashTable *ht = Z_ARRVAL_P(vp);
 				writeInt(static_cast<int32_t>(zend_hash_num_elements(ht)));
 				zval *elem;
 				ZEND_HASH_FOREACH_VAL(ht, elem) {
 					ZVAL_DEREF(elem);
+					if (Z_TYPE_P(elem) != IS_LONG) {
+						throw NbtInvalidArgError("IntArrayTag elements must be ints");
+					}
 					writeInt(static_cast<int32_t>(Z_LVAL_P(elem)));
 				} ZEND_HASH_FOREACH_END();
 				return;
@@ -799,13 +861,6 @@ public:
 		writeTagPayload(Z_OBJ_P(tagZv), type, 0);
 	}
 };
-
-void checkFormat(zend_long format, uint32_t argNum) {
-	if (format < FORMAT_LITTLE_ENDIAN || format > FORMAT_BIG_ENDIAN) {
-		zend_argument_value_error(argNum, "must be a valid NBT_FORMAT_* constant");
-		throw std::bad_alloc(); // sentinel: exception already thrown
-	}
-}
 
 } // namespace
 
@@ -839,6 +894,9 @@ PHP_FUNCTION(nbt_read) {
 		zval *tmp = offsetZv;
 		ZVAL_DEREF(tmp);
 		offset = zval_get_long(tmp);
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 	}
 	if (offset < 0 || static_cast<size_t>(offset) > ZSTR_LEN(buffer)) {
 		const NbtClasses *cls = nullptr;
@@ -940,6 +998,9 @@ PHP_FUNCTION(nbt_read_headless) {
 		zval *tmp = offsetZv;
 		ZVAL_DEREF(tmp);
 		offset = zval_get_long(tmp);
+		if (UNEXPECTED(EG(exception))) {
+			RETURN_THROWS();
+		}
 	}
 	if (offset < 0 || static_cast<size_t>(offset) > ZSTR_LEN(buffer)) {
 		const NbtClasses *cls = nullptr;
